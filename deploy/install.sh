@@ -117,7 +117,7 @@ case $EXPOSE in
     if ! command -v cloudflared >/dev/null; then
       say "Installing cloudflared"
       if [ $PKG = apt ]; then
-        mkdir -p --mode=0755 /usr/share/keyrings
+        install -d -m 0755 /usr/share/keyrings
         curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg > /usr/share/keyrings/cloudflare-main.gpg
         echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' > /etc/apt/sources.list.d/cloudflared.list
         apt-get update -qq && install_pkgs cloudflared
