@@ -1,0 +1,7 @@
+#cloud-config
+# Paste into "Initialization script" (Oracle) or "Startup script"/user data elsewhere when creating
+# the VM. Change RELAY_DOMAIN first. Then put the Kick app in /etc/streamerz-relay.env and restart.
+package_update: true
+package_upgrade: true
+runcmd:
+  - [bash, -c, "curl -fsSL https://raw.githubusercontent.com/PedroZamecki/streamerz-relay/main/deploy/install.sh | RELAY_DOMAIN=acc.streamerz.app EXPOSE=caddy bash"]

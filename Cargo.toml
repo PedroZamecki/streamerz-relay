@@ -1,0 +1,62 @@
+[package]
+name = "streamerz-relay"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "Kick webhook relay for Streamerz: receives Kick's signed webhooks and passes them to desktops over WebSockets."
+repository = "https://github.com/PedroZamecki/streamerz-relay"
+publish = false
+
+[[bin]]
+name = "streamerz-relay"
+path = "src/main.rs"
+
+[[bin]]
+name = "relay-bench"
+path = "src/bin/bench.rs"
+required-features = ["bench"]
+
+[features]
+bench = ["dep:rand", "rsa/sha2", "dep:tokio-tungstenite", "futures-util/std", "axum/json", "axum/query"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1"] }
+base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+indexmap = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+subtle = "2"
+time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs", "process", "io-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+url = "2"
+rand = { version = "0.8", optional = true }
+tokio-tungstenite = { version = "0.26", optional = true }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+futures-util = "0.3"
+tempfile = "3"
+tokio-tungstenite = "0.26"
+
+[[test]]
+name = "relay"
+required-features = ["bench"]
+
+# RSA key generation in the tests is slow without optimizations.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3

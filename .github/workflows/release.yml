@@ -1,0 +1,93 @@
+name: release
+
+# Every push to main releases a new version when its commits call for one: `type!:` is major,
+# feat minor, fix and perf patch, anything else releases nothing. The first release is v0.1.0.
+# Static binaries for x86_64 and aarch64 (Oracle's free Ampere machines) with their checksums.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: next
+        run: |
+          last=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          if [ -z "$last" ]; then
+            echo "version=v0.1.0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          IFS=. read -r major minor patch <<< "${last#v}"
+          level=0
+          while read -r subject; do
+            if [[ $subject =~ ^[a-z]+(\([^)]*\))?!: ]]; then level=3
+            elif [[ $subject =~ ^feat(\([^)]*\))?: ]] && [ $level -lt 2 ]; then level=2
+            elif [[ $subject =~ ^(fix|perf)(\([^)]*\))?: ]] && [ $level -lt 1 ]; then level=1
+            fi
+          done < <(git log --format=%s "$last..HEAD")
+          case $level in
+            3) echo "version=v$((major + 1)).0.0" >> "$GITHUB_OUTPUT" ;;
+            2) echo "version=v$major.$((minor + 1)).0" >> "$GITHUB_OUTPUT" ;;
+            1) echo "version=v$major.$minor.$((patch + 1))" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Nothing to release since $last." >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+
+  build:
+    needs: version
+    if: needs.version.outputs.version != ''
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get install -y -qq musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
+      - name: Package
+        run: |
+          name=streamerz-relay-${{ matrix.arch }}-linux.tar.gz
+          tar -czf "$name" -C target/${{ matrix.arch }}-unknown-linux-musl/release streamerz-relay
+          sha256sum "$name" > "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-${{ matrix.arch }}
+          path: streamerz-relay-*
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "streamerz-relay $VERSION" --notes "Static Linux binaries. Install or update: see deploy/install.sh in the README."

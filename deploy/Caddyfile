@@ -1,0 +1,5 @@
+# Caddy gets and renews the certificate by itself. Point the domain at this server and open
+# ports 80 and 443. install.sh writes the domain in.
+{$RELAY_DOMAIN:acc.streamerz.app} {
+	reverse_proxy 127.0.0.1:8787
+}
