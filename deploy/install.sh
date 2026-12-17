@@ -108,7 +108,7 @@ case $EXPOSE in
       fi
     fi
     curl -fsSL "https://raw.githubusercontent.com/$REPO/main/deploy/Caddyfile" | sed "s/{\$RELAY_DOMAIN:acc.streamerz.app}/$RELAY_DOMAIN/" > /etc/caddy/Caddyfile
-    open_port
+    open_port || echo "Could not open ports 80 and 443 in the firewall: open them yourself."
     systemctl enable caddy >/dev/null 2>&1; systemctl reload-or-restart caddy
     URL="https://$RELAY_DOMAIN"
     ;;
@@ -129,7 +129,7 @@ case $EXPOSE in
     cloudflared service install "$CLOUDFLARE_TUNNEL_TOKEN" >/dev/null
     URL="https://${RELAY_DOMAIN:-<your tunnel hostname>}"
     ;;
-  none) URL="http://127.0.0.1:8787 (put your proxy in front)" ;;
+  none) URL="http://127.0.0.1:8787" ;;
   *) echo "EXPOSE must be caddy, tunnel or none"; exit 1 ;;
 esac
 
@@ -141,6 +141,7 @@ fi
 say "Done"
 echo "Relay:        $URL"
 echo "Kick webhook: $URL/api/v1/kick/events"
+[ "$EXPOSE" = none ] && echo "              (put your HTTPS proxy in front of it)"
 echo "Settings:     $ENV_FILE"
 if [ "$NEED_KICK" = 1 ]; then
   echo
