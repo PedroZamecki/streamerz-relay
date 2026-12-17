@@ -32,11 +32,15 @@ jobs:
             exit 0
           fi
           IFS=. read -r major minor patch <<< "${last#v}"
+          # Patterns in variables: bash can't parse parentheses written inside [[ =~ ]].
+          breaking='^[a-z]+(\([^)]*\))?!:'
+          feature='^feat(\([^)]*\))?:'
+          fixing='^(fix|perf)(\([^)]*\))?:'
           level=0
           while read -r subject; do
-            if [[ $subject =~ ^[a-z]+(\([^)]*\))?!: ]]; then level=3
-            elif [[ $subject =~ ^feat(\([^)]*\))?: ]] && [ $level -lt 2 ]; then level=2
-            elif [[ $subject =~ ^(fix|perf)(\([^)]*\))?: ]] && [ $level -lt 1 ]; then level=1
+            if [[ $subject =~ $breaking ]]; then level=3
+            elif [[ $subject =~ $feature ]] && [ $level -lt 2 ]; then level=2
+            elif [[ $subject =~ $fixing ]] && [ $level -lt 1 ]; then level=1
             fi
           done < <(git log --format=%s "$last..HEAD")
           case $level in
