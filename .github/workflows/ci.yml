@@ -13,6 +13,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Commit messages
+        run: scripts/commits.sh "origin/${{ github.base_ref }}..${{ github.event.pull_request.head.sha }}"
+
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -27,3 +37,11 @@ jobs:
       - run: cargo test --features bench
       - name: Installer syntax
         run: bash -n deploy/install.sh && shellcheck -S warning deploy/install.sh
+
+  # The one check main requires, so jobs can change without touching the repository's rules.
+  ci-ok:
+    needs: [rules, check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
