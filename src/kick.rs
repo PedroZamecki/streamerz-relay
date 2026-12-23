@@ -1,6 +1,6 @@
 //! Kick's public API: the webhook signing key, the channel behind a user token, and the app's
 //! event subscriptions. https://docs.kick.com
-use crate::Clock;
+use crate::{Clock, Held};
 use rsa::RsaPublicKey;
 use rsa::pkcs1::EncodeRsaPublicKey;
 use rsa::pkcs8::DecodePublicKey;
@@ -101,7 +101,7 @@ impl Kick {
     /// Fetches Kick's key, unless another call fetched one since `since`: one fetch at a time.
     pub async fn fetch_key(&self, since: i64) -> Result<PublicKey, &'static str> {
         let _one = self.fetching.lock().await;
-        if let Some(k) = self.key.lock().unwrap().as_ref().filter(|k| k.at >= since) {
+        if let Some(k) = self.key.held().as_ref().filter(|k| k.at >= since) {
             return Ok(k.key.clone());
         }
         let response = self
@@ -118,7 +118,7 @@ impl Kick {
             .as_str()
             .ok_or(PUBLIC_KEY_UNAVAILABLE)?;
         let key = PublicKey::from_pem(pem).ok_or(PUBLIC_KEY_UNAVAILABLE)?;
-        *self.key.lock().unwrap() = Some(Key {
+        *self.key.held() = Some(Key {
             key: key.clone(),
             at: self.now(),
         });
@@ -128,12 +128,7 @@ impl Kick {
     /// Whether Kick signed `data`. Errs when its key can't be had.
     pub async fn signed(&self, data: &[u8], signature: &[u8]) -> Result<bool, &'static str> {
         let now = self.now();
-        let cached = self
-            .key
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|k| (k.key.clone(), k.at));
+        let cached = self.key.held().as_ref().map(|k| (k.key.clone(), k.at));
         let (key, at) = match cached {
             Some((key, at)) if now - at < KEY_TTL_MS => (key, at),
             _ => (self.fetch_key(now).await?, self.now()),
@@ -149,7 +144,7 @@ impl Kick {
     }
 
     pub fn key_status(&self) -> Value {
-        match self.key.lock().unwrap().as_ref() {
+        match self.key.held().as_ref() {
             Some(k) => {
                 json!({ "cached": true, "ageSec": ((self.now() - k.at) as f64 / 1000.0).round() as i64 })
             }
@@ -177,7 +172,7 @@ impl Kick {
 
     pub async fn app_token(&self, fresh: bool) -> Result<String, &'static str> {
         if !fresh
-            && let Some((token, until)) = self.app.lock().unwrap().as_ref()
+            && let Some((token, until)) = self.app.held().as_ref()
             && *until > self.now()
         {
             return Ok(token.clone());
@@ -204,7 +199,7 @@ impl Kick {
             .ok_or(CREDENTIALS_REFUSED)?
             .to_owned();
         let life = body["expires_in"].as_f64().unwrap_or(0.0).max(60.0) - 60.0;
-        *self.app.lock().unwrap() = Some((token.clone(), self.now() + (life * 1000.0) as i64));
+        *self.app.held() = Some((token.clone(), self.now() + (life * 1000.0) as i64));
         Ok(token)
     }
 
