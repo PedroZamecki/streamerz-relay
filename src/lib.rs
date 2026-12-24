@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use store::{Store, Sub};
 use subtle::ConstantTimeEq;
@@ -32,6 +32,17 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc};
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Takes a lock also after someone panicked holding it: one bad request must not stop all those after it.
+pub(crate) trait Held<T> {
+    fn held(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Held<T> for Mutex<T> {
+    fn held(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 pub const HOOK: &str = "/api/v1/kick/events";
 const FEED: &str = "/api/v1/desktop/kick/";
@@ -229,7 +240,7 @@ struct Busy<'a> {
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        if let Some(live) = self.relay.shared.lock().unwrap().live.get_mut(&self.uid) {
+        if let Some(live) = self.relay.shared.held().live.get_mut(&self.uid) {
             live.busy -= 1;
         }
     }
@@ -268,8 +279,7 @@ impl Relay {
     pub fn start(self: &Arc<Self>) {
         let held: Vec<u64> = self
             .shared
-            .lock()
-            .unwrap()
+            .held()
             .store
             .rooms
             .iter()
@@ -302,23 +312,17 @@ impl Relay {
     }
 
     fn lock_for(&self, uid: u64) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks.lock().unwrap().entry(uid).or_default().clone()
+        self.locks.held().entry(uid).or_default().clone()
     }
 
     fn busy(&self, uid: u64) -> Busy<'_> {
-        self.shared
-            .lock()
-            .unwrap()
-            .live
-            .entry(uid)
-            .or_default()
-            .busy += 1;
+        self.shared.held().live.entry(uid).or_default().busy += 1;
         Busy { relay: self, uid }
     }
 
     /// Drops expired events, and the broadcasters with nothing left. Runs every five minutes.
     pub fn sweep(&self) {
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.shared.held();
         let Shared { store, live } = &mut *shared;
         let now = self.now();
         let ids: Vec<u64> = store.rooms.keys().copied().collect();
@@ -331,14 +335,13 @@ impl Relay {
         live.retain(|uid, l| l.active() || l.idle.is_some() || store.rooms.contains_key(uid));
         let kept: BTreeSet<u64> = live.keys().copied().collect();
         self.locks
-            .lock()
-            .unwrap()
+            .held()
             .retain(|uid, lock| kept.contains(uid) || Arc::strong_count(lock) > 1);
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.shared.held();
         for live in shared.live.values_mut() {
             if let Some(idle) = live.idle.take() {
                 idle.abort();
@@ -349,7 +352,7 @@ impl Relay {
     }
 
     fn schedule_idle(self: &Arc<Self>, uid: u64, delay: u64) {
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.shared.held();
         let live = shared.live.entry(uid).or_default();
         if let Some(idle) = live.idle.take() {
             idle.abort();
@@ -365,7 +368,7 @@ impl Relay {
         let relay = self.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            if let Some(live) = relay.shared.lock().unwrap().live.get_mut(&uid) {
+            if let Some(live) = relay.shared.held().live.get_mut(&uid) {
                 live.idle = None;
             }
             relay.unsubscribe_idle(uid, delay).await;
@@ -378,7 +381,7 @@ impl Relay {
         let _busy = self.busy(uid);
         let _one = lock.lock().await;
         let owned: Vec<String> = {
-            let shared = self.shared.lock().unwrap();
+            let shared = self.shared.held();
             let listening = shared
                 .live
                 .get(&uid)
@@ -399,7 +402,7 @@ impl Relay {
             self.schedule_idle(uid, delay.max(60_000));
             return;
         }
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.shared.held();
         shared.store.room(uid).subs.clear();
         if let Err(e) = shared.store.save_subscriptions(uid) {
             self.log(&format!("could not save subscriptions: {:?}", e.kind()));
@@ -410,7 +413,7 @@ impl Relay {
     async fn subscribe(&self, uid: u64, mask: Mask) -> Result<(), &'static str> {
         let names: Vec<&'static str> = mask.names().collect();
         let current = {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = self.shared.held();
             let listening = shared.live.get(&uid).is_some_and(|l| !l.clients.is_empty());
             let room = shared.store.room(uid);
             // With another desktop listening, what is already subscribed needs no second look.
@@ -468,7 +471,7 @@ impl Relay {
                 }
             }
         }
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.shared.held();
         shared.live.entry(uid).or_default().refused = refused;
         let any = names.iter().any(|n| next.contains_key(*n));
         shared.store.room(uid).subs = next;
@@ -565,7 +568,7 @@ impl Relay {
             body: &text,
         })
         .expect("envelope");
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.shared.held();
         let Shared { store, live } = &mut *shared;
         // Keep events only for channels a desktop asked for.
         let state = live.get_mut(&uid);
@@ -668,7 +671,7 @@ impl Relay {
     }
 
     pub fn status(&self, only: Option<u64>) -> Value {
-        let shared = self.shared.lock().unwrap();
+        let shared = self.shared.held();
         let ids: BTreeSet<u64> = shared
             .store
             .rooms
@@ -712,7 +715,7 @@ impl Relay {
     }
 
     pub fn health(&self) -> Value {
-        let shared = self.shared.lock().unwrap();
+        let shared = self.shared.held();
         let ids: BTreeSet<u64> = shared
             .store
             .rooms
@@ -832,7 +835,7 @@ impl Relay {
         let busy = self.busy(uid);
         let one = lock.lock().await;
         {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = self.shared.held();
             let live = shared.live.entry(uid).or_default();
             if live.clients.len() + live.pending >= CLIENTS_PER_BROADCASTER {
                 return error(429, "too_many_connections");
@@ -848,13 +851,7 @@ impl Relay {
             self.schedule_idle(uid, self.config.idle_ms);
             return error(503, "kick_unavailable");
         }
-        self.shared
-            .lock()
-            .unwrap()
-            .live
-            .entry(uid)
-            .or_default()
-            .pending += 1;
+        self.shared.held().live.entry(uid).or_default().pending += 1;
         drop(one);
         drop(busy);
         let failed = self.clone();
@@ -867,7 +864,7 @@ impl Relay {
             .max_message_size(4096)
             .max_frame_size(4096)
             .on_failed_upgrade(move |_| {
-                if let Some(live) = failed.shared.lock().unwrap().live.get_mut(&uid) {
+                if let Some(live) = failed.shared.held().live.get_mut(&uid) {
                     live.pending -= 1;
                 }
                 failed.schedule_idle(uid, failed.config.idle_ms);
@@ -888,7 +885,7 @@ impl Relay {
         let cid = self.next_client.fetch_add(1, Ordering::Relaxed);
         // Replay and join under one lock, so no live event lands between them.
         let replay = {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = self.shared.held();
             let Shared { store, live } = &mut *shared;
             let state = live.entry(uid).or_default();
             state.pending -= 1;
@@ -950,7 +947,7 @@ impl Relay {
             }
         }
         let empty = {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = self.shared.held();
             let state = shared.live.entry(uid).or_default();
             state.clients.remove(&cid);
             state.clients.is_empty()
@@ -1049,6 +1046,20 @@ pub async fn serve(relay: Arc<Relay>, listener: TcpListener, shutdown: impl Futu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_with_a_lock_held_stops_nobody_else() {
+        let shared = Arc::new(Mutex::new(1));
+        let bad = shared.clone();
+        let ended = std::thread::spawn(move || {
+            let _held = bad.held();
+            panic!("a bad request");
+        });
+        assert!(ended.join().is_err());
+        assert!(shared.is_poisoned());
+        *shared.held() += 1;
+        assert_eq!(*shared.held(), 2);
+    }
 
     #[test]
     fn shapes_are_checked_like_the_node_relay() {

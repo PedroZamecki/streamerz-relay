@@ -3,6 +3,8 @@
 Description=Streamerz Kick webhook relay
 After=network-online.target
 Wants=network-online.target
+# Never given up on, however often it had to be started again.
+StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=/etc/streamerz-relay.env
