@@ -4,7 +4,7 @@
 //!
 //!   cargo build --release --features bench
 //!   target/release/relay-bench --relay target/release/streamerz-relay [--rate 100] [--seconds 30]
-//!       [--broadcasters 50] [--desktops 2] [--burst-seconds 10] [--concurrency 64] [--workers 2]
+//!       [--broadcasters 50] [--desktops 2] [--burst-seconds 10] [--concurrency 64] [--workers 1]
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,7 @@ fn args() -> Args {
         desktops: 2,
         burst_seconds: 10,
         concurrency: 64,
-        workers: "2".into(),
+        workers: "1".into(),
     };
     let list: Vec<String> = std::env::args().skip(1).collect();
     for pair in list.chunks(2) {
