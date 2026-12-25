@@ -1317,7 +1317,6 @@ dependencies = [
  "time",
  "tokio",
  "tokio-tungstenite 0.26.2",
- "tower",
  "url",
 ]
 

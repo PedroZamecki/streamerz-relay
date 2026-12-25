@@ -19,6 +19,7 @@ use events::{FOLLOW, Mask, SUPPORTED};
 use futures_util::SinkExt;
 use http_body_util::BodyExt;
 use kick::{Kick, integer};
+use ring::digest::{SHA256, digest};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -604,8 +605,8 @@ impl Relay {
                 let given = header(headers, "x-relay-secret")
                     .or_else(|| authorization.strip_prefix("Bearer "))
                     .unwrap_or("");
-                let digest = |text: &str| <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes());
-                if bool::from(digest(given).ct_eq(&digest(secret))) {
+                let digest = |text: &str| digest(&SHA256, text.as_bytes());
+                if bool::from(digest(given).as_ref().ct_eq(digest(secret).as_ref())) {
                     Ok(None)
                 } else {
                     Err((401, "relay_secret_required"))
