@@ -265,11 +265,14 @@ impl Kick {
         if !response.status().is_success() {
             return Err(SUBSCRIPTIONS_UNAVAILABLE);
         }
-        let body: Value = response
+        let mut body: Value = response
             .json()
             .await
             .map_err(|_| SUBSCRIPTIONS_UNAVAILABLE)?;
-        Ok(body["data"].as_array().cloned().unwrap_or_default())
+        match body.get_mut("data").map(Value::take) {
+            Some(Value::Array(rows)) => Ok(rows),
+            _ => Ok(vec![]),
+        }
     }
 
     pub async fn list(&self, uid: Option<u64>) -> Result<Vec<Value>, &'static str> {

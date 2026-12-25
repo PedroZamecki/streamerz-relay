@@ -751,26 +751,11 @@ impl Relay {
 
     pub fn health(&self) -> Value {
         let shared = self.shared.held();
-        let ids: BTreeSet<u64> = shared
-            .store
-            .rooms
-            .keys()
-            .chain(shared.live.keys())
-            .copied()
-            .collect();
-        let (mut connected, mut active) = (0, 0);
-        for uid in ids {
-            let clients = shared.live.get(&uid).map_or(0, |l| l.clients.len());
-            connected += clients;
-            if clients > 0
-                || shared
-                    .store
-                    .rooms
-                    .get(&uid)
-                    .is_some_and(|r| !r.subs.is_empty())
-            {
-                active += 1;
-            }
+        let clients = |uid| shared.live.get(uid).map_or(0, |l| l.clients.len());
+        let connected: usize = shared.live.keys().map(clients).sum();
+        let mut active = shared.live.keys().filter(|uid| clients(uid) > 0).count();
+        for (uid, room) in &shared.store.rooms {
+            active += usize::from(clients(uid) == 0 && !room.subs.is_empty());
         }
         json!({
             "ok": true, "mode": self.config.auth.mode(), "uptimeSec": self.uptime(),
