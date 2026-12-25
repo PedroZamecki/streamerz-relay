@@ -51,7 +51,8 @@ install -m 755 "$TMP/streamerz-relay" /usr/local/bin/streamerz-relay
 
 if [ ! -f "$ENV_FILE" ]; then
   say "Writing $ENV_FILE"
-  umask 077
+  # Private from the start; what comes after (repository keys) must stay readable by others.
+  install -m 600 /dev/null "$ENV_FILE"
   cat > "$ENV_FILE" <<CONF
 KICK_CLIENT_ID=${KICK_CLIENT_ID:-}
 KICK_CLIENT_SECRET=${KICK_CLIENT_SECRET:-}
@@ -64,7 +65,6 @@ PORT=8787
 IDLE_UNSUBSCRIBE_MS=600000
 WORKERS=2
 CONF
-  chmod 600 "$ENV_FILE"
 fi
 
 curl -fsSL -o /etc/systemd/system/streamerz-relay.service \
