@@ -861,8 +861,8 @@ impl Relay {
         let relay = self.clone();
         let since = self.now();
         upgrade
-            // Desktops send only control frames: small buffers keep each socket a few KB.
-            .read_buffer_size(4096)
+            // Desktops send only control frames: a small buffer keeps each socket light.
+            .read_buffer_size(512)
             .write_buffer_size(16 * 1024)
             .max_message_size(4096)
             .max_frame_size(4096)
