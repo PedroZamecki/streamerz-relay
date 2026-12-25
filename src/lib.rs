@@ -20,7 +20,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use kick::{Kick, integer};
 use ring::digest::{SHA256, digest};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -224,19 +224,38 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// The channel a payload belongs to, or None when it doesn't name exactly one.
-fn broadcaster_of(payload: &Value) -> Option<u64> {
-    let ids: Vec<&Value> = [
-        payload.get("broadcaster").and_then(|b| b.get("user_id")),
-        payload.get("broadcaster_user_id"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let first = integer(ids.first()?)?;
-    ids.iter()
-        .all(|id| integer(id) == Some(first))
-        .then_some(first)
+/// What the relay looks at in Kick's body; the rest is only skipped over.
+#[derive(Deserialize)]
+struct Payload {
+    #[serde(default)]
+    broadcaster: Value,
+    #[serde(default, deserialize_with = "present")]
+    broadcaster_user_id: Option<Value>,
+    #[serde(default)]
+    follower: Value,
+}
+
+/// Tells a null from nothing at all.
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+impl Payload {
+    /// The channel it belongs to, or None when it doesn't name exactly one.
+    fn broadcaster(&self) -> Option<u64> {
+        let by_user = self.broadcaster.get("user_id").map(integer);
+        let by_id = self.broadcaster_user_id.as_ref().map(integer);
+        match (by_user, by_id) {
+            (Some(one), Some(other)) if one != other => None,
+            (one, other) => one.or(other)?,
+        }
+    }
+
+    /// Whether it names who followed, or says it can't.
+    fn names_follower(&self) -> bool {
+        self.follower.get("user_id").and_then(integer).is_some()
+            || truthy(self.follower.get("is_anonymous"))
+    }
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -548,23 +567,14 @@ impl Relay {
         let Ok(text) = std::str::from_utf8(&signed[start..]) else {
             return reply(400, None);
         };
-        let Ok(payload) = serde_json::from_str::<Value>(text) else {
+        let Ok(payload) = serde_json::from_str::<Payload>(text) else {
             return reply(400, None);
         };
-        let Some(uid) = broadcaster_of(&payload) else {
+        let Some(uid) = payload.broadcaster() else {
             return reply(400, None);
         };
         // Kick signs the id, time and body, not the type header: a follow has to look like one.
-        let follower = payload.get("follower");
-        if kind == FOLLOW
-            && integer(
-                follower
-                    .and_then(|f| f.get("user_id"))
-                    .unwrap_or(&Value::Null),
-            )
-            .is_none()
-            && !truthy(follower.and_then(|f| f.get("is_anonymous")))
-        {
+        if kind == FOLLOW && !payload.names_follower() {
             return reply(400, None);
         }
         let now = self.now();
@@ -1090,30 +1100,26 @@ mod tests {
 
     #[test]
     fn a_payload_names_exactly_one_channel() {
+        let channel = |payload: Value| {
+            serde_json::from_str::<Payload>(&payload.to_string())
+                .unwrap()
+                .broadcaster()
+        };
+        let user = |id: Value| json!({ "broadcaster": { "user_id": id } });
+        let both = |id: Value, other: Value| json!({ "x": [{}], "broadcaster": { "user_id": id }, "broadcaster_user_id": other });
+        assert_eq!(channel(user(json!(42))), Some(42));
+        assert_eq!(channel(json!({ "broadcaster_user_id": 42 })), Some(42));
+        assert_eq!(channel(both(json!(42), json!(42))), Some(42));
+        assert_eq!(channel(both(json!(42), json!(43))), None);
+        assert_eq!(channel(both(json!(42), json!(null))), None);
+        assert_eq!(channel(both(json!(null), json!(42))), None);
+        assert_eq!(channel(both(json!("a"), json!("a"))), None);
+        assert_eq!(channel(user(json!("42"))), None);
+        assert_eq!(channel(json!({ "broadcaster_user_id": null })), None);
         assert_eq!(
-            broadcaster_of(&json!({ "broadcaster": { "user_id": 42 } })),
+            channel(json!({ "broadcaster": "me", "broadcaster_user_id": 42 })),
             Some(42)
         );
-        assert_eq!(
-            broadcaster_of(&json!({ "broadcaster_user_id": 42 })),
-            Some(42)
-        );
-        assert_eq!(
-            broadcaster_of(&json!({ "broadcaster": { "user_id": 42 }, "broadcaster_user_id": 42 })),
-            Some(42)
-        );
-        assert_eq!(
-            broadcaster_of(&json!({ "broadcaster": { "user_id": 42 }, "broadcaster_user_id": 43 })),
-            None
-        );
-        assert_eq!(
-            broadcaster_of(&json!({ "broadcaster": { "user_id": "42" } })),
-            None
-        );
-        assert_eq!(
-            broadcaster_of(&json!({ "broadcaster_user_id": null })),
-            None
-        );
-        assert_eq!(broadcaster_of(&json!({})), None);
+        assert_eq!(channel(json!({})), None);
     }
 }
