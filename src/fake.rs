@@ -157,7 +157,18 @@ async fn handle(
             assert_eq!(token, "app-token");
             let mut subs = kick.subs.lock().unwrap();
             match method {
-                Method::GET => Json(json!({ "data": *subs })).into_response(),
+                Method::GET => {
+                    let of = query.iter().find(|(k, _)| k == "broadcaster_user_id");
+                    let of = of.map(|(_, uid)| json!(uid.parse::<u64>().unwrap()));
+                    let rows: Vec<&Value> = subs
+                        .iter()
+                        .filter(|s| {
+                            of.as_ref()
+                                .is_none_or(|uid| s["broadcaster_user_id"] == *uid)
+                        })
+                        .collect();
+                    Json(json!({ "data": rows })).into_response()
+                }
                 Method::DELETE => {
                     let ids: Vec<&String> = query
                         .iter()

@@ -251,7 +251,6 @@ struct Signed {
 }
 
 impl Poster {
-    /// Posts one follow for a broadcaster chosen in turn; returns the status and how long it took.
     /// One signed follow for a broadcaster chosen in turn.
     fn make(&self) -> Signed {
         let n = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -273,8 +272,8 @@ impl Poster {
         }
     }
 
-    /// Signs `count` events ahead on every core, so a burst measures the relay, not the signing.
-    fn presign(self: &Arc<Self>, count: usize) {
+    /// Signs `count` events ahead on every core, so a phase measures the relay, not the signing.
+    fn presign(&self, count: usize) {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let made: Vec<Signed> = std::thread::scope(|scope| {
             let parts: Vec<_> = (0..threads)
@@ -464,6 +463,7 @@ async fn main() {
         pool: Mutex::new(vec![]),
     });
     let mut phases = vec![];
+    poster.presign((args.rate * args.seconds) as usize);
     phases.push(
         run_phase(
             "Steady",
