@@ -17,14 +17,14 @@ path = "src/bin/bench.rs"
 required-features = ["bench"]
 
 [features]
-bench = ["dep:rand", "dep:rsa", "dep:sha2", "dep:tokio-tungstenite", "axum/json", "axum/query", "futures-util/std", "tokio/process"]
+bench = ["dep:rand", "dep:rsa", "dep:sha2", "dep:tokio-tungstenite", "axum/json", "axum/query", "hyper-util/service", "futures-util/std", "tokio/process"]
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1"] }
+axum = { version = "0.8", default-features = false, features = ["ws"] }
 base64 = "0.22"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

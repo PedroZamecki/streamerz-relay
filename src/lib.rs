@@ -8,16 +8,16 @@ pub mod fake;
 pub mod kick;
 pub mod store;
 
-use axum::body::Body;
+use axum::body::Bytes;
+use axum::extract::FromRequestParts;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header as name};
 use base64::Engine;
 use config::{Auth, Config};
 use events::{FOLLOW, Mask, SUPPORTED};
 use futures_util::SinkExt;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
 use kick::{Kick, integer};
 use ring::digest::{SHA256, digest};
 use serde::Serialize;
@@ -53,14 +53,25 @@ const CLIENTS_PER_BROADCASTER: usize = 8;
 const QUEUE: usize = 4096;
 /// A desktop that takes this long to take one message is gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// A webhook's body has this long to arrive.
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const FRESH_MS: i64 = 300_000;
 const SWEEP: Duration = Duration::from_secs(300);
-const HEADERS: [(&str, &str); 4] = [
-    ("cache-control", "no-store"),
-    ("x-content-type-options", "nosniff"),
-    ("referrer-policy", "no-referrer"),
-    ("x-frame-options", "DENY"),
+static HEADERS: [(HeaderName, HeaderValue); 4] = [
+    (name::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+    (
+        name::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    ),
+    (
+        name::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    ),
+    (name::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
 ];
+
+type Request = hyper::Request<Incoming>;
+type Response = hyper::Response<Full<Bytes>>;
 
 pub fn system_clock() -> Clock {
     Arc::new(|| {
@@ -148,20 +159,19 @@ struct Envelope<'a> {
 }
 
 fn reply(status: u16, body: Option<Value>) -> Response {
-    let mut response = Response::builder().status(status);
-    for (name, value) in HEADERS {
-        response = response.header(name, value);
-    }
-    match body {
-        Some(body) => response
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("response"),
-        None => response
-            .header("content-length", "0")
-            .body(Body::empty())
-            .expect("response"),
-    }
+    let (kind, body) = match body {
+        Some(body) => (
+            (name::CONTENT_TYPE, "application/json"),
+            Bytes::from(body.to_string()),
+        ),
+        None => ((name::CONTENT_LENGTH, "0"), Bytes::new()),
+    };
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() = StatusCode::from_u16(status).expect("status");
+    let headers = response.headers_mut();
+    headers.extend(HEADERS.iter().cloned());
+    headers.insert(kind.0, HeaderValue::from_static(kind.1));
+    response
 }
 
 fn error(status: u16, code: &str) -> Response {
@@ -482,16 +492,12 @@ impl Relay {
         if any { Ok(()) } else { Err("kick_refused") }
     }
 
-    async fn read_body(body: Body, declared: Option<usize>) -> Option<Vec<u8>> {
-        if declared.is_some_and(|n| n > BODY_LIMIT) {
-            return None;
-        }
-        let mut body = body;
-        let mut data = Vec::new();
-        let mut size = 0usize;
+    /// Adds the whole body to `data`; false when it is too large or cut short.
+    async fn read_body(mut body: Incoming, data: &mut Vec<u8>) -> bool {
+        let mut size = 0;
         // Read an oversized chunked body to its end, keeping none of it, so the answer gets through.
         while let Some(frame) = body.frame().await {
-            let Ok(frame) = frame else { return None };
+            let Ok(frame) = frame else { return false };
             if let Ok(chunk) = frame.into_data() {
                 size += chunk.len();
                 if size <= BODY_LIMIT {
@@ -499,10 +505,10 @@ impl Relay {
                 }
             }
         }
-        (size <= BODY_LIMIT).then_some(data)
+        size <= BODY_LIMIT
     }
 
-    async fn webhook(&self, headers: &HeaderMap, body: Body) -> Response {
+    async fn webhook(&self, headers: &HeaderMap, body: Incoming) -> Response {
         let id = header(headers, "kick-event-message-id").unwrap_or("");
         let time = header(headers, "kick-event-message-timestamp").unwrap_or("");
         let signature = header(headers, "kick-event-signature").unwrap_or("");
@@ -511,35 +517,38 @@ impl Relay {
         let Some(kind) = events::index(event_type).filter(|_| version == "1") else {
             return reply(204, None);
         };
-        let fresh = store::parse_time(time).is_some_and(|t| (self.now() - t).abs() < FRESH_MS);
-        if !ulid(id) || !fresh || !signature_shape(signature) {
+        let sent = store::parse_time(time).filter(|t| (self.now() - t).abs() < FRESH_MS);
+        let Some(sent) = sent.filter(|_| ulid(id) && signature_shape(signature)) else {
             return reply(403, None);
-        }
-        let declared = header(headers, "content-length").and_then(|v| v.parse().ok());
-        let read =
-            tokio::time::timeout(Duration::from_secs(10), Self::read_body(body, declared)).await;
-        let Ok(Some(raw)) = read else {
-            let mut response = reply(413, None);
-            response
-                .headers_mut()
-                .insert("connection", HeaderValue::from_static("close"));
-            return response;
         };
+        let declared = header(headers, "content-length").and_then(|v| v.parse().ok());
+        let declared = declared.unwrap_or(0);
+        // What Kick signed: the id, the time and the body, in one buffer.
+        let mut signed = format!("{id}.{time}.").into_bytes();
+        let start = signed.len();
+        let whole = declared <= BODY_LIMIT && {
+            signed.reserve_exact(declared.min(4096));
+            let read = Self::read_body(body, &mut signed);
+            matches!(tokio::time::timeout(BODY_TIMEOUT, read).await, Ok(true))
+        };
+        if !whole {
+            let mut response = reply(413, None);
+            let close = HeaderValue::from_static("close");
+            response.headers_mut().insert(name::CONNECTION, close);
+            return response;
+        }
         let Ok(sig) = base64::engine::general_purpose::STANDARD.decode(signature) else {
             return reply(403, None);
         };
-        let mut signed = Vec::with_capacity(id.len() + time.len() + 2 + raw.len());
-        signed.extend_from_slice(format!("{id}.{time}.").as_bytes());
-        signed.extend_from_slice(&raw);
         match self.kick.signed(&signed, &sig).await {
             Err(_) => return reply(503, None),
             Ok(false) => return reply(403, None),
             Ok(true) => {}
         }
-        let Ok(text) = String::from_utf8(raw) else {
+        let Ok(text) = std::str::from_utf8(&signed[start..]) else {
             return reply(400, None);
         };
-        let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+        let Ok(payload) = serde_json::from_str::<Value>(text) else {
             return reply(400, None);
         };
         let Some(uid) = broadcaster_of(&payload) else {
@@ -566,7 +575,7 @@ impl Relay {
             signature,
             event_type,
             event_version: version,
-            body: &text,
+            body: text,
         })
         .expect("envelope");
         let mut shared = self.shared.held();
@@ -578,8 +587,7 @@ impl Relay {
         if !wanted || store.rooms.get(&uid).is_some_and(|r| r.has(id)) {
             return reply(204, None);
         }
-        let event_time = store::parse_time(time).unwrap_or(now);
-        if let Err(e) = store.append(uid, id, event_time, kind, &data) {
+        if let Err(e) = store.append(uid, id, sent, kind, &data) {
             self.log(&format!("could not store an event: {:?}", e.kind()));
             return reply(503, None);
         }
@@ -761,14 +769,13 @@ impl Relay {
     }
 
     async fn route(self: Arc<Self>, request: Request) -> Response {
-        let path = request.uri().path().to_owned();
-        let method = request.method().clone();
+        let path = request.uri().path();
+        let method = request.method();
         let only = |allowed: Method| -> Option<Response> {
-            (method != allowed).then(|| {
+            (*method != allowed).then(|| {
                 let mut response = error(405, "method_not_allowed");
-                response
-                    .headers_mut()
-                    .insert("allow", HeaderValue::from_str(allowed.as_str()).unwrap());
+                let allowed = HeaderValue::from_str(allowed.as_str()).expect("method");
+                response.headers_mut().insert(name::ALLOW, allowed);
                 response
             })
         };
@@ -793,7 +800,7 @@ impl Relay {
                 Ok(uid) => reply(200, Some(self.status(uid))),
             };
         }
-        let Some((feed, uid)) = feed(&path) else {
+        let Some((feed, uid)) = feed(path) else {
             return error(404, "not_found");
         };
         self.feed(request, feed, uid).await
@@ -866,6 +873,7 @@ impl Relay {
                 failed.schedule_idle(uid, failed.config.idle_ms);
             })
             .on_upgrade(move |socket| relay.desktop(socket, uid, mask, after, since))
+            .map(|_| Full::default())
     }
 
     /// One desktop's socket: the replay, then live events, pings and nothing else.
@@ -958,11 +966,6 @@ impl Relay {
             self.schedule_idle(uid, self.config.idle_ms);
         }
     }
-
-    /// The router, as a service hyper can run.
-    pub fn router(self: &Arc<Self>) -> axum::Router {
-        axum::Router::new().fallback(route).with_state(self.clone())
-    }
 }
 
 /// Sends one message, giving up on a desktop that takes too long to take it.
@@ -971,10 +974,6 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
         tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await,
         Ok(Ok(()))
     )
-}
-
-async fn route(State(relay): State<Arc<Relay>>, request: Request) -> Response {
-    relay.route(request).await
 }
 
 fn feed(path: &str) -> Option<(&'static str, u64)> {
@@ -996,10 +995,8 @@ fn feed(path: &str) -> Option<(&'static str, u64)> {
 /// connections at once and gives requests in flight up to five seconds.
 pub async fn serve(relay: Arc<Relay>, listener: TcpListener, shutdown: impl Future<Output = ()>) {
     use hyper_util::rt::{TokioIo, TokioTimer};
-    use hyper_util::service::TowerToHyperService;
     let max = relay.config.max_connections;
     let slots = Arc::new(Semaphore::new(max));
-    let service = TowerToHyperService::new(relay.router());
     let (stopping, stop) = tokio::sync::watch::channel(false);
     tokio::pin!(shutdown);
     loop {
@@ -1019,11 +1016,16 @@ pub async fn serve(relay: Arc<Relay>, listener: TcpListener, shutdown: impl Futu
             },
         };
         let _ = stream.set_nodelay(true);
+        let relay = relay.clone();
+        let service = hyper::service::service_fn(move |request| {
+            let answer = relay.clone().route(request);
+            async { Ok::<_, std::convert::Infallible>(answer.await) }
+        });
         let connection = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(Duration::from_secs(10))
             .max_buf_size(64 * 1024)
-            .serve_connection(TokioIo::new(stream), service.clone())
+            .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
         let mut stop = stop.clone();
         tokio::spawn(async move {
