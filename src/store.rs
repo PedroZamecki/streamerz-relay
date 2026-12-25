@@ -266,6 +266,10 @@ impl Store {
                 }
                 None => {
                     room.lines += 1;
+                    // Cut short by a crash: the next event is written over it, not after it.
+                    if !ended {
+                        break;
+                    }
                     room.size += read as u64;
                 }
             }
@@ -495,6 +499,19 @@ mod tests {
             .unwrap();
         add(&mut store, 2, FOLLOW).unwrap();
         assert_eq!(all(&store, None), lines(&[1, 2]));
+        let store = Store::open(dir.path(), 10, 1000).unwrap();
+        assert_eq!(all(&store, None), lines(&[1, 2]));
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_does_not_spoil_the_next_one_on_a_full_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file can't be written again without it.
+        fs::create_dir(dir.path().join("42.tmp")).unwrap();
+        let log = dir.path().join("42.jsonl");
+        fs::write(&log, line(1, FOLLOW, "é") + "\n{\"id\":\"01JFG").unwrap();
+        let mut store = Store::open(dir.path(), 10, 1000).unwrap();
+        add(&mut store, 2, FOLLOW).unwrap();
         let store = Store::open(dir.path(), 10, 1000).unwrap();
         assert_eq!(all(&store, None), lines(&[1, 2]));
     }
