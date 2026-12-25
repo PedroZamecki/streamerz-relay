@@ -25,7 +25,6 @@ base64 = "0.22"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
-indexmap = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 ring = "0.17"
 rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }

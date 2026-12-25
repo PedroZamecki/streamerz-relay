@@ -26,7 +26,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use store::{Store, Sub};
+use store::{Replay, Room, Store, Sub};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc};
@@ -574,12 +574,7 @@ impl Relay {
         let state = live.get_mut(&uid);
         let wanted = state.as_ref().is_some_and(|l| l.active())
             || store.rooms.get(&uid).is_some_and(|r| !r.subs.is_empty());
-        if !wanted
-            || store
-                .rooms
-                .get(&uid)
-                .is_some_and(|r| r.index.contains_key(id))
-        {
+        if !wanted || store.rooms.get(&uid).is_some_and(|r| r.has(id)) {
             return reply(204, None);
         }
         let event_time = store::parse_time(time).unwrap_or(now);
@@ -703,7 +698,7 @@ impl Relay {
                 "clients": clients,
                 "subscriptions": subscriptions,
                 "refused": live.map(|l| l.refused.clone()).unwrap_or_default(),
-                "queuedEvents": room.map_or(0, |r| r.index.len()),
+                "queuedEvents": room.map_or(0, Room::queued),
                 "lastEventAt": room.filter(|r| r.last_event_at > 0).map(|r| iso(r.last_event_at)),
             }));
         }
@@ -897,14 +892,20 @@ impl Relay {
                 .replay(uid, after.as_deref(), mask, self.now())
                 .unwrap_or_else(|e| {
                     self.log(&format!("could not read kept events: {:?}", e.kind()));
-                    vec![]
+                    Replay::default()
                 })
         };
         let streamerz = matches!(self.config.auth, Auth::Streamerz { .. });
         let mut open = true;
         for line in replay {
-            if !send(&mut socket, Message::Text(line.into())).await {
-                open = false;
+            match line {
+                Ok(line) => open = send(&mut socket, Message::Text(line.into())).await,
+                Err(e) => {
+                    self.log(&format!("could not read kept events: {:?}", e.kind()));
+                    break;
+                }
+            }
+            if !open {
                 break;
             }
         }
