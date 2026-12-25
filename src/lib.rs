@@ -30,7 +30,7 @@ use std::time::Duration;
 use store::{Replay, Room, Store, Sub};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedMutexGuard, Semaphore, mpsc};
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -263,16 +263,36 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 /// Counts subscription work for a broadcaster while it runs or waits, and stops counting on drop.
-struct Busy<'a> {
-    relay: &'a Relay,
+struct Busy {
+    relay: Arc<Relay>,
     uid: u64,
 }
 
-impl Drop for Busy<'_> {
+impl Drop for Busy {
     fn drop(&mut self) {
         if let Some(live) = self.relay.shared.held().live.get_mut(&self.uid) {
             live.busy -= 1;
         }
+    }
+}
+
+/// A desktop accepted but not yet joined. Dropped before it joined, the channel is idle again.
+struct Pending {
+    relay: Arc<Relay>,
+    uid: u64,
+    joined: bool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.joined {
+            return;
+        }
+        if let Some(live) = self.relay.shared.held().live.get_mut(&self.uid) {
+            live.pending -= 1;
+        }
+        self.relay
+            .schedule_idle(self.uid, self.relay.config.idle_ms);
     }
 }
 
@@ -345,9 +365,10 @@ impl Relay {
         self.locks.held().entry(uid).or_default().clone()
     }
 
-    fn busy(&self, uid: u64) -> Busy<'_> {
+    fn busy(self: &Arc<Self>, uid: u64) -> Busy {
         self.shared.held().live.entry(uid).or_default().busy += 1;
-        Busy { relay: self, uid }
+        let relay = self.clone();
+        Busy { relay, uid }
     }
 
     /// Drops expired events, and the broadcasters with nothing left. Runs every five minutes.
@@ -844,31 +865,15 @@ impl Relay {
             Ok(Some(owner)) if owner != uid => return error(403, "kick_channel_not_yours"),
             Ok(_) => {}
         }
-        let lock = self.lock_for(uid);
         let busy = self.busy(uid);
-        let one = lock.lock().await;
-        {
-            let mut shared = self.shared.held();
-            let live = shared.live.entry(uid).or_default();
-            if live.clients.len() + live.pending >= CLIENTS_PER_BROADCASTER {
-                return error(429, "too_many_connections");
-            }
-            if let Some(idle) = live.idle.take() {
-                idle.abort();
-            }
-        }
-        if let Err(e) = self.subscribe(uid, mask).await {
-            self.log(&format!("subscribe failed: {e}"));
-            drop(one);
-            drop(busy);
-            self.schedule_idle(uid, self.config.idle_ms);
-            return error(503, "kick_unavailable");
-        }
-        self.shared.held().live.entry(uid).or_default().pending += 1;
-        drop(one);
-        drop(busy);
-        let failed = self.clone();
-        let relay = self.clone();
+        let one = self.lock_for(uid).lock_owned().await;
+        // On its own: a desktop gone while Kick answers must not leave a subscription nobody knows of.
+        let admitted = tokio::spawn(self.clone().admit(uid, mask, one, busy)).await;
+        let pending = match admitted {
+            Ok(Ok(pending)) => pending,
+            Ok(Err((status, code))) => return error(status, code),
+            Err(_) => return error(503, "kick_unavailable"),
+        };
         let since = self.now();
         upgrade
             // Desktops send only control frames: a small buffer keeps each socket light.
@@ -876,25 +881,53 @@ impl Relay {
             .write_buffer_size(16 * 1024)
             .max_message_size(4096)
             .max_frame_size(4096)
-            .on_failed_upgrade(move |_| {
-                if let Some(live) = failed.shared.held().live.get_mut(&uid) {
-                    live.pending -= 1;
-                }
-                failed.schedule_idle(uid, failed.config.idle_ms);
-            })
-            .on_upgrade(move |socket| relay.desktop(socket, uid, mask, after, since))
+            .on_upgrade(move |socket| self.desktop(socket, pending, mask, after, since))
             .map(|_| Full::default())
+    }
+
+    /// Makes room for one more desktop on a channel, with Kick sending what it wants.
+    async fn admit(
+        self: Arc<Self>,
+        uid: u64,
+        mask: Mask,
+        _one: OwnedMutexGuard<()>,
+        busy: Busy,
+    ) -> Result<Pending, (u16, &'static str)> {
+        {
+            let mut shared = self.shared.held();
+            let live = shared.live.entry(uid).or_default();
+            if live.clients.len() + live.pending >= CLIENTS_PER_BROADCASTER {
+                return Err((429, "too_many_connections"));
+            }
+            if let Some(idle) = live.idle.take() {
+                idle.abort();
+            }
+        }
+        if let Err(e) = self.subscribe(uid, mask).await {
+            self.log(&format!("subscribe failed: {e}"));
+            drop(busy);
+            self.schedule_idle(uid, self.config.idle_ms);
+            return Err((503, "kick_unavailable"));
+        }
+        self.shared.held().live.entry(uid).or_default().pending += 1;
+        drop(busy);
+        Ok(Pending {
+            relay: self,
+            uid,
+            joined: false,
+        })
     }
 
     /// One desktop's socket: the replay, then live events, pings and nothing else.
     async fn desktop(
         self: Arc<Self>,
         mut socket: WebSocket,
-        uid: u64,
+        mut pending: Pending,
         mask: Mask,
         after: Option<String>,
         since: i64,
     ) {
+        let uid = pending.uid;
         let (tx, mut rx) = mpsc::channel(QUEUE);
         let cid = self.next_client.fetch_add(1, Ordering::Relaxed);
         // Replay and join under one lock, so no live event lands between them.
@@ -903,6 +936,7 @@ impl Relay {
             let Shared { store, live } = &mut *shared;
             let state = live.entry(uid).or_default();
             state.pending -= 1;
+            pending.joined = true;
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }

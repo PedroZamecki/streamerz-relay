@@ -944,6 +944,23 @@ async fn subscriptions_start_with_a_desktop_and_end_after_the_idle_grace() {
 }
 
 #[tokio::test]
+async fn a_desktop_that_leaves_while_kick_is_asked_leaves_no_subscription_behind() {
+    let env = vec![("IDLE_UNSUBSCRIBE_MS", "250".to_owned())];
+    let server = start(Setup {
+        env,
+        ..Setup::default()
+    })
+    .await;
+    server.kick.slow.store(300, Ordering::Relaxed);
+    let desktop = listen(&server, "events/42?events=kicks.gifted", owner());
+    let gone = tokio::time::timeout(Duration::from_millis(150), desktop).await;
+    assert!(gone.is_err(), "still asking Kick");
+    until("the unsubscribe", || server.kick.of("DELETE").len() == 1).await;
+    assert_eq!(server.kick.of("DELETE")[0].query, "?id=sub-kicks.gifted-42");
+    assert_eq!(server.kick.subs.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn kick_refusing_or_failing_keeps_the_desktop_out_until_it_retries() {
     let server = start(Setup::default()).await;
     server

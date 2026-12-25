@@ -12,7 +12,7 @@ use rsa::signature::{SignatureEncoding, Signer};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -30,6 +30,8 @@ pub struct FakeKick {
     pub key_fetches: AtomicUsize,
     /// While set, every connection is dropped, as if Kick were unreachable.
     pub down: AtomicBool,
+    /// How long a new subscription takes, in milliseconds.
+    pub slow: AtomicU64,
     pub refuse: Mutex<HashSet<String>>,
     pub accounts: HashMap<&'static str, Vec<&'static str>>,
     pub owners: HashMap<&'static str, u64>,
@@ -54,6 +56,7 @@ impl FakeKick {
             subs: Mutex::new(vec![]),
             key_fetches: AtomicUsize::new(0),
             down: AtomicBool::new(false),
+            slow: AtomicU64::new(0),
             refuse: Mutex::new(HashSet::new()),
             accounts: HashMap::from([("sza_ok", vec!["kick_follows"]), ("sza_free", vec![])]),
             owners: HashMap::from([("kick-42", 42), ("kick-43", 43)]),
@@ -155,6 +158,10 @@ async fn handle(
         },
         "/public/v1/events/subscriptions" => {
             assert_eq!(token, "app-token");
+            if method == Method::POST {
+                let slow = kick.slow.load(Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
             let mut subs = kick.subs.lock().unwrap();
             match method {
                 Method::GET => {
