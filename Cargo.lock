@@ -1305,7 +1305,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "indexmap",
  "rand 0.8.8",
  "reqwest",
  "ring",
@@ -1318,7 +1317,6 @@ dependencies = [
  "time",
  "tokio",
  "tokio-tungstenite 0.26.2",
- "tower",
  "url",
 ]
 

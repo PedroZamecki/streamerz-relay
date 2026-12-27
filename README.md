@@ -10,8 +10,8 @@ It speaks the same protocol as the Node relay in `streamerz-web/vps-relay` and r
 folder, so Streamerz needs no change and a running relay can be swapped in place.
 
 - One static binary of under 4 MB, with no runtime to install.
-- 5 MB of RAM when idle, about 8 MB with 100 desktops connected and 24 MB with 1,000.
-- About 4.5% of one core at 100 webhooks a second, and over 4,000 a second on two threads with
+- 2.5 MB of RAM when idle, about 3.5 MB with 100 desktops connected and 9 MB with 1,000.
+- Under 6% of one core at 100 webhooks a second, and over 4,000 a second on one thread with
   nothing lost.
 - Restarts in a fraction of a second. Events kept before a restart are replayed from where each
   desktop stopped.
@@ -69,8 +69,8 @@ curl -fsSL https://raw.githubusercontent.com/PedroZamecki/streamerz-relay/main/d
 ```
 
 The installer downloads the right binary from the latest release, checks its SHA-256, installs a
-locked-down systemd service, writes `/etc/streamerz-relay.env` with a random relay secret and turns
-on automatic security updates. Run it again to update; it keeps your settings.
+locked-down systemd service, writes `/etc/streamerz-relay.env` with a random relay secret and, on
+Debian and Ubuntu, turns on automatic security updates. Run it again to update; it keeps your settings.
 
 ### 4. Connect Kick and Streamerz
 
@@ -120,8 +120,9 @@ Each WebSocket message is one event, Kick's body byte for byte:
   channel's owner, checked again every 15 minutes. Browsers are refused (any `Origin` header). At most
   8 desktops per channel. A desktop that falls 4,096 events behind or takes 10 seconds to take one is
   dropped, so a slow one never holds the rest up; it resumes from its last event.
-- The server: 10-second header timeout, 10,000 connections at most (`MAX_CONNECTIONS`), and on
-  `SIGTERM` idle connections close at once while requests in flight finish.
+- The server: 10-second header timeout, 10,000 HTTP connections at most (`MAX_CONNECTIONS`, not
+  counting desktops already listening), and on `SIGTERM` idle connections close at once while requests
+  in flight finish.
 
 ## Stress test
 
@@ -132,22 +133,22 @@ steady rate, a burst with one desktop that stops reading, and a restart in the m
 ```sh
 cargo build --release --features bench
 target/release/relay-bench --relay target/release/streamerz-relay --rate 100 --seconds 60 \
-  --broadcasters 200 --desktops 2 --burst-seconds 10 --concurrency 128 --workers 2
+  --broadcasters 200 --desktops 2 --burst-seconds 10 --concurrency 128 --workers 1
 ```
 
-Run it on the server too, to see that machine's numbers. Results on a desktop (12 threads, relay
-limited to 2 worker threads), with the bench on the same machine:
+Run it on the server too, to see that machine's numbers. Results of the static binary on a desktop
+(12 threads, busy with other work), with the bench on the same machine:
 
-200 broadcasters x 2 desktops, 2 worker threads. Idle RSS 5.0 MB, 13.1 MB with every desktop connected (connected in 2340 ms).
+200 broadcasters x 2 desktops, 1 worker threads. Idle RSS 2.4 MB, 5.2 MB with every desktop connected (connected in 434 ms).
 
 | Phase | Sent | Rate/s | 204 | Failed | Ack p50 / p95 / p99 / max ms | Delivered | Repeats | Delivery p50 / p95 / p99 ms | RSS / peak MB | CPU % |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Steady | 6001 | 100 | 6001 | 0 | 0.70 / 2.82 / 6.59 / 21.5 | 12002 of 12002 | 0 | 0.66 / 2.72 / 6.24 | 13.3 / 14.3 | 4.4 |
-| Burst, one desktop stuck | 41207 | 4110 | 41207 | 0 | 20.93 / 54.37 / 230.35 / 737.3 | 82414 of 82414 | 0 | 27.46 / 77.41 / 221.95 | 19.9 / 19.9 | 97.5 |
+| Steady | 6001 | 100 | 6001 | 0 | 0.56 / 1.45 / 3.15 / 16.3 | 12002 of 12002 | 0 | 0.57 / 1.51 / 3.06 | 6.5 / 6.5 | 3.2 |
+| Burst, one desktop stuck | 42936 | 4289 | 42936 | 0 | 21.14 / 78.49 / 228.43 / 527.7 | 85872 of 85872 | 0 | 36.51 / 81.25 / 223.64 | 15.0 / 15.4 | 60.9 |
 
-Restart: stopped and serving again in 589 ms; the resuming desktop got 50 of the 50 events sent before the stop (repeats: 0).
+Restart: stopped and serving again in 139 ms; the resuming desktop got 50 of the 50 events sent before the stop (repeats: 0).
 
-The burst ran at 41 times the 100 webhooks a second planned for, with no failure, loss or repeat. The p99 there comes from
+The burst ran at 42 times the 100 webhooks a second planned for, with no failure, loss or repeat. The p99 there comes from
 the bench and the relay sharing the CPU.
 
 ## Develop

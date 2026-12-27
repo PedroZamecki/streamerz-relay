@@ -1,9 +1,7 @@
 //! Kick's public API: the webhook signing key, the channel behind a user token, and the app's
 //! event subscriptions. https://docs.kick.com
 use crate::{Clock, Held};
-use rsa::RsaPublicKey;
-use rsa::pkcs1::EncodeRsaPublicKey;
-use rsa::pkcs8::DecodePublicKey;
+use base64::Engine;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -23,15 +21,48 @@ pub fn integer(value: &Value) -> Option<u64> {
     (n > 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_991.0).then_some(n as u64)
 }
 
-/// Kick's RSA key, kept as PKCS#1 DER for ring, which verifies about ten times faster than a
-/// pure Rust RSA.
+/// Kick's RSA key, kept as PKCS#1 DER for ring.
 #[derive(Clone)]
 pub struct PublicKey(std::sync::Arc<[u8]>);
 
+/// Takes one DER value of this type: its content, and what comes after it.
+fn der(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    let (first, rest) = data.strip_prefix(&[tag])?.split_first()?;
+    let (len, rest) = match first {
+        0..=0x7f => (usize::from(*first), rest),
+        0x81 => (usize::from(*rest.first()?), &rest[1..]),
+        0x82 => (
+            usize::from(u16::from_be_bytes(*rest.first_chunk()?)),
+            &rest[2..],
+        ),
+        _ => return None,
+    };
+    rest.split_at_checked(len)
+}
+
 impl PublicKey {
+    /// Takes the RSA key out of a "PUBLIC KEY" (SubjectPublicKeyInfo, RFC 5280).
     pub fn from_pem(pem: &str) -> Option<PublicKey> {
-        let key = RsaPublicKey::from_public_key_pem(pem.trim()).ok()?;
-        Some(PublicKey(key.to_pkcs1_der().ok()?.as_bytes().into()))
+        const SEQUENCE: u8 = 0x30;
+        const INTEGER: u8 = 2;
+        const BIT_STRING: u8 = 3;
+        /// The algorithm: rsaEncryption, no parameters.
+        const RSA: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+        let text = pem
+            .trim()
+            .strip_prefix("-----BEGIN PUBLIC KEY-----")?
+            .strip_suffix("-----END PUBLIC KEY-----")?;
+        let text: String = text.split_whitespace().collect();
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .ok()?;
+        let (info, _) = der(&data, SEQUENCE)?;
+        let (algorithm, info) = der(info, SEQUENCE)?;
+        let (key, _) = der(info, BIT_STRING)?;
+        let key = key.strip_prefix(&[0]).filter(|_| algorithm == RSA)?;
+        let (modulus, exponent) = der(der(key, SEQUENCE)?.0, INTEGER)?;
+        // ring takes no key under 2048 bits.
+        (modulus.len() > 256 && der(exponent, INTEGER)?.1.is_empty()).then(|| PublicKey(key.into()))
     }
 
     /// Whether `signature` is RSA PKCS#1 v1.5 with SHA-256 over `data`.
@@ -234,11 +265,14 @@ impl Kick {
         if !response.status().is_success() {
             return Err(SUBSCRIPTIONS_UNAVAILABLE);
         }
-        let body: Value = response
+        let mut body: Value = response
             .json()
             .await
             .map_err(|_| SUBSCRIPTIONS_UNAVAILABLE)?;
-        Ok(body["data"].as_array().cloned().unwrap_or_default())
+        match body.get_mut("data").map(Value::take) {
+            Some(Value::Array(rows)) => Ok(rows),
+            _ => Ok(vec![]),
+        }
     }
 
     pub async fn list(&self, uid: Option<u64>) -> Result<Vec<Value>, &'static str> {
@@ -280,6 +314,44 @@ fn urlencode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_public_key_that_is_not_rsa_or_is_cut_is_refused() {
+        let pem = |data: &[u8]| {
+            let text = base64::engine::general_purpose::STANDARD.encode(data);
+            format!("-----BEGIN PUBLIC KEY-----\n{text}\n-----END PUBLIC KEY-----\n")
+        };
+        // An RSA key of 2048 bits: the header, a modulus of ones and the exponent 65537.
+        let mut good =
+            b"\x30\x82\x01\x22\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00\
+            \x03\x82\x01\x0f\x00\x30\x82\x01\x0a\x02\x82\x01\x01\x00"
+                .to_vec();
+        good.extend_from_slice(&[0xff; 256]);
+        good.extend_from_slice(b"\x02\x03\x01\x00\x01");
+        let key = PublicKey::from_pem(&pem(&good)).unwrap();
+        assert_eq!(*key.0, good[24..]);
+        for cut in 0..good.len() {
+            assert!(PublicKey::from_pem(&pem(&good[..cut])).is_none(), "{cut}");
+        }
+        let mut other = good.clone();
+        other[16] = 10;
+        assert!(PublicKey::from_pem(&pem(&other)).is_none(), "not RSA");
+        // Ed25519.
+        let other = [
+            &b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00"[..],
+            &[7; 32],
+        ]
+        .concat();
+        assert!(PublicKey::from_pem(&pem(&other)).is_none());
+        for bad in [
+            "",
+            "nope",
+            "-----BEGIN PUBLIC KEY-----",
+            "-----BEGIN PUBLIC KEY----------END PUBLIC KEY-----",
+        ] {
+            assert!(PublicKey::from_pem(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn ids_are_positive_safe_integers() {

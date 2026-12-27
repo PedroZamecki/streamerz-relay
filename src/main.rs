@@ -10,14 +10,19 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // A small machine needs few threads: two workers handle far more than Kick sends.
+    // One thread handles far more than Kick sends, with less memory and no waking of others.
     let workers = std::env::var("WORKERS")
         .ok()
         .and_then(|w| w.parse().ok())
-        .unwrap_or(2usize)
+        .unwrap_or(1usize)
         .clamp(1, 64);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
+    let mut runtime = match workers {
+        1 => tokio::runtime::Builder::new_current_thread(),
+        _ => tokio::runtime::Builder::new_multi_thread(),
+    };
+    // Has no effect with a single thread.
+    runtime.worker_threads(workers);
+    let runtime = runtime
         .max_blocking_threads(4)
         .enable_all()
         .build()
